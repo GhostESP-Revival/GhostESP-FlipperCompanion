@@ -208,6 +208,9 @@ struct AppState {
     char ir_current_universal_file[64];
     bool ir_universal_buttons_mode;
     bool ir_file_buttons_mode;
+    bool ir_sweep_active; // Universal send in progress, polled from the tick
+    bool ir_sweep_have_output;
+    uint32_t ir_sweep_start;
     uint8_t* ir_file_buffer;
     size_t ir_file_buffer_size;
     char ir_file_path[128];

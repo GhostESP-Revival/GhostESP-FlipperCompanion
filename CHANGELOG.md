@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Fixed a stack overflow when parsing raw IR send replies.
+- Fixed the IR "No match" dialog showing corrupted text.
+- Fixed long IR lists losing their first entries, and `.ir` file buttons being skipped or cut off.
+- Fixed OK/Back being ignored during a universal IR send.
+- Fixed "Send Stop On Back" defaulting to off on fresh installs.
+- Fixed the sniff menu label not matching the selected mode after returning to it.
+- Fixed Clear Wardrives leaving the most recent wardrive file behind.
+
 ## v1.9.1
 
 - Stripped terminal color/control codes from text and logs.

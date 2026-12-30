@@ -414,6 +414,8 @@ int32_t ghost_esp_app(void* p) {
         view_dispatcher_attach_to_gui(state->view_dispatcher, gui, ViewDispatcherTypeFullscreen);
         view_dispatcher_set_navigation_event_callback(state->view_dispatcher, back_event_callback);
         view_dispatcher_set_event_callback_context(state->view_dispatcher, state);
+        view_dispatcher_set_tick_event_callback(
+            state->view_dispatcher, ir_sweep_tick_callback, furi_ms_to_ticks(200));
         view_dispatcher_run(state->view_dispatcher);
     }
 

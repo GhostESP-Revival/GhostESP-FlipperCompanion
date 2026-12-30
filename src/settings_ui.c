@@ -34,6 +34,21 @@ static inline void create_new_log(AppState* app) {
     }
 }
 
+// An open file can't be removed, and a finished capture stays open until the
+// next session starts.
+static void close_current_capture(AppState* app) {
+    if(!app->uart_context || !app->uart_context->storageContext) return;
+
+    UartStorageContext* storage_ctx = app->uart_context->storageContext;
+    furi_mutex_acquire(app->uart_context->worker_mutex, FuriWaitForever);
+    if(storage_ctx->current_file && storage_file_is_open(storage_ctx->current_file)) {
+        storage_file_sync(storage_ctx->current_file);
+        storage_file_close(storage_ctx->current_file);
+    }
+    storage_ctx->HasOpenedFile = false;
+    furi_mutex_release(app->uart_context->worker_mutex);
+}
+
 void clear_log_files(void* context) {
     AppState* app = (AppState*)context;
     if(!app) return;
@@ -90,15 +105,7 @@ void clear_pcap_files(void* context) {
     AppState* app = (AppState*)context;
     if(!app) return;
 
-    // Close current file if open
-    if(app->uart_context && app->uart_context->storageContext &&
-       app->uart_context->storageContext->current_file) {
-        if(storage_file_is_open(app->uart_context->storageContext->current_file)) {
-            storage_file_sync(app->uart_context->storageContext->current_file);
-            storage_file_close(app->uart_context->storageContext->current_file);
-        }
-        app->uart_context->storageContext->HasOpenedFile = false;
-    }
+    close_current_capture(app);
 
     // Stack allocation for better performance
     char filename[MAX_FILENAME_LEN];
@@ -141,6 +148,8 @@ cleanup:
 void clear_wardrive_files(void* context) {
     AppState* app = (AppState*)context;
     if(!app) return;
+
+    close_current_capture(app);
 
     // Stack allocation for better performance
     char filename[MAX_FILENAME_LEN];
