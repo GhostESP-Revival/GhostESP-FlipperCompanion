@@ -103,10 +103,10 @@ SettingsResult settings_storage_load(Settings* settings, const char* path) {
 
     File* file = storage_file_alloc(storage);
     if(!storage_file_open(file, path, FSAM_READ, FSOM_OPEN_EXISTING)) {
-        FURI_LOG_W("SettingsStorage", "Settings file doesn't exist, creating with defaults");
+        // The caller owns the defaults, so report this instead of saving zeros.
+        FURI_LOG_W("SettingsStorage", "Settings file doesn't exist");
         storage_file_free(file);
-        memset(settings, 0, sizeof(Settings));
-        return settings_storage_save(settings, path);
+        return SETTINGS_FILE_ERROR;
     }
 
     bool success = verify_header(file);

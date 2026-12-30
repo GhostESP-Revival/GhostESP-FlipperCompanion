@@ -138,6 +138,24 @@ bool uart_copy_text_buffer(UartContext* uart, char* out, size_t out_size, size_t
     return true;
 }
 
+// Copy the oldest buffered text and return the total length available, which may
+// exceed what was copied. Pass a NULL buffer to query the length only.
+size_t uart_copy_text_buffer_head(UartContext* uart, char* out, size_t out_size) {
+    if(out && out_size) out[0] = '\0';
+    if(!uart || !uart->text_manager) return 0;
+    if(furi_mutex_acquire(uart->text_manager->mutex, 300) != FuriStatusOk) return 0;
+
+    size_t available = uart->text_manager->length;
+    if(out && out_size) {
+        size_t copy_size = (available >= out_size) ? (out_size - 1) : available;
+        memcpy(out, uart->text_manager->buffer, copy_size);
+        out[copy_size] = '\0';
+    }
+
+    furi_mutex_release(uart->text_manager->mutex);
+    return available;
+}
+
 bool uart_copy_text_buffer_tail(UartContext* uart, char* out, size_t out_size, size_t* out_len) {
     if(out_len) *out_len = 0;
     if(!uart || !uart->text_manager || !out || out_size == 0) {

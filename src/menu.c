@@ -2175,8 +2175,9 @@ static const MenuCommand ir_commands[] = {
     },
 };
 
-#define IR_UART_PARSE_BUF_SIZE 1024
-#define IR_INITIAL_CAPACITY    4
+#define IR_REPLY_CHUNK_SIZE 1024
+#define IR_REPLY_MAX_SIZE   4096 // Fits a full catalog of IR_SIGNAL_CAPACITY entries
+#define IR_INITIAL_CAPACITY 4
 
 static bool ir_grow_catalog(
     void** catalog,
@@ -2248,18 +2249,17 @@ static char* next_line(char* buf, size_t* offset) {
     return start;
 }
 
-// Count reply lines that begin with an "[index]" entry marker.
+// Count complete reply lines that begin with an "[index]" entry marker.
 static size_t ir_count_entry_lines(const char* buf) {
     size_t count = 0;
     const char* p = buf;
     while(p && *p) {
         const char* nl = strchr(p, '\n');
-        const char* end = nl ? nl : p + strlen(p);
+        if(!nl) break; // Still arriving
         const char* s = p;
-        while(s < end && (*s == ' ' || *s == '\t'))
+        while(s < nl && (*s == ' ' || *s == '\t'))
             s++;
-        if(s < end && *s == '[') count++;
-        if(!nl) break;
+        if(*s == '[') count++;
         p = nl + 1;
     }
     return count;
@@ -2281,48 +2281,51 @@ static int ir_header_entry_count(const char* buf) {
 // arrived; other replies are considered complete after a short quiet period.
 // This prevents parsing a partially-received list (which showed only some IR
 // buttons until the view was reopened).
-static bool ir_wait_for_reply(
-    AppState* state,
-    char* buffer,
-    size_t buffer_size,
-    size_t* out_len,
-    bool expect_entry_list,
-    uint32_t timeout_ms) {
-    if(!state || !state->uart_context || !buffer || buffer_size == 0) return false;
+// The caller must have reset the text buffers before sending the command.
+// Returns a buffer the caller must free, or NULL if nothing arrived.
+static char* ir_wait_for_reply(AppState* state, bool expect_entry_list, uint32_t timeout_ms) {
+    if(!state || !state->uart_context) return NULL;
 
-    size_t len = 0;
+    char* buffer = NULL;
+    size_t buffer_size = 0;
+    size_t last_len = 0;
     uint32_t start = furi_get_tick();
     uint32_t last_change = start;
-    size_t last_len = 0;
     bool seen_header = false;
 
     while(furi_get_tick() - start < timeout_ms) {
         furi_delay_ms(50);
-        if(!uart_copy_text_buffer_tail(state->uart_context, buffer, buffer_size, &len) ||
-           len == 0) {
+        size_t len = uart_copy_text_buffer_head(state->uart_context, NULL, 0);
+        if(len == 0) continue;
+
+        if(len == last_len) {
+            if(seen_header && furi_get_tick() - last_change >= 300) break;
             continue;
         }
+        last_len = len;
+        last_change = furi_get_tick();
 
-        const bool header =
-            strstr(buffer, "Signals in ") || strstr(buffer, "Unique buttons in ") ||
-            strstr(buffer, "IR files in ") || strstr(buffer, "Universal Files in ");
-        if(header) seen_header = true;
+        // Grow only as far as the reply needs; the old contents are re-copied.
+        if(len >= buffer_size && buffer_size < IR_REPLY_MAX_SIZE) {
+            buffer_size = (len / IR_REPLY_CHUNK_SIZE + 1) * IR_REPLY_CHUNK_SIZE;
+            if(buffer_size > IR_REPLY_MAX_SIZE) buffer_size = IR_REPLY_MAX_SIZE;
+            free(buffer);
+            buffer = malloc(buffer_size);
+        }
+        uart_copy_text_buffer_head(state->uart_context, buffer, buffer_size);
+
+        if(strstr(buffer, "Signals in ") || strstr(buffer, "Unique buttons in ") ||
+           strstr(buffer, "IR files in ") || strstr(buffer, "Universal Files in ")) {
+            seen_header = true;
+        }
 
         if(expect_entry_list) {
             const int expected = ir_header_entry_count(buffer);
             if(expected > 0 && ir_count_entry_lines(buffer) >= (size_t)expected) break;
         }
-
-        if(len != last_len) {
-            last_len = len;
-            last_change = furi_get_tick();
-        } else if(seen_header && furi_get_tick() - last_change >= 300) {
-            break;
-        }
     }
 
-    if(out_len) *out_len = len;
-    return len > 0;
+    return buffer;
 }
 
 static bool ir_query_and_parse_list(AppState* state) {
@@ -2331,14 +2334,14 @@ static bool ir_query_and_parse_list(AppState* state) {
     uart_reset_text_buffers(state->uart_context);
     send_uart_command("ir list\n", state);
 
-    char buffer[IR_UART_PARSE_BUF_SIZE];
-
-    if(!ir_wait_for_reply(state, buffer, sizeof(buffer), NULL, false, 2000)) {
-        return false;
-    }
+    char* buffer = ir_wait_for_reply(state, false, 2000);
+    if(!buffer) return false;
 
     state->ir_remote_count = 0;
-    if(!ir_ensure_remotes(state, 1)) return false;
+    if(!ir_ensure_remotes(state, 1)) {
+        free(buffer);
+        return false;
+    }
 
     size_t pos = 0;
     char* line = NULL;
@@ -2366,6 +2369,7 @@ static bool ir_query_and_parse_list(AppState* state) {
         }
     }
 
+    free(buffer);
     return state->ir_remote_count > 0;
 }
 
@@ -2378,14 +2382,14 @@ static bool ir_query_and_parse_show(AppState* state, uint32_t remote_index) {
     snprintf(cmd, sizeof(cmd), "ir show %lu\n", (unsigned long)remote_index);
     send_uart_command(cmd, state);
 
-    char buffer[IR_UART_PARSE_BUF_SIZE];
-
-    if(!ir_wait_for_reply(state, buffer, sizeof(buffer), NULL, true, 3000)) {
-        return false;
-    }
+    char* buffer = ir_wait_for_reply(state, true, 3000);
+    if(!buffer) return false;
 
     state->ir_signal_count = 0;
-    if(!ir_ensure_signals(state, 1)) return false;
+    if(!ir_ensure_signals(state, 1)) {
+        free(buffer);
+        return false;
+    }
 
     size_t pos = 0;
     char* line = NULL;
@@ -2421,139 +2425,91 @@ static bool ir_query_and_parse_show(AppState* state, uint32_t remote_index) {
         }
     }
 
+    free(buffer);
     return state->ir_signal_count > 0;
 }
 
-// Stream/index .ir file without holding entire file in RAM
+// Handle one complete line of an .ir file. A "name:" line closes the previous
+// signal block and opens a new one. Returns false once the catalog is full.
+static bool ir_index_line(AppState* state, char* line, size_t line_offset) {
+    if(strncmp(line, "name:", 5) != 0) return true;
+
+    size_t slot = state->ir_signal_count;
+    if(slot > 0) {
+        state->ir_signal_block_lengths[slot - 1] =
+            line_offset - state->ir_signal_block_offsets[slot - 1];
+    }
+    if(!ir_ensure_signals(state, slot + 1)) return false;
+
+    char* name = line + 5;
+    while(*name == ' ' || *name == '\t')
+        name++;
+    size_t name_len = strlen(name);
+    while(name_len > 0 && (name[name_len - 1] == ' ' || name[name_len - 1] == '\t'))
+        name_len--;
+
+    IrSignalEntry* e = &state->ir_signals[slot];
+    if(name_len >= sizeof(e->name)) name_len = sizeof(e->name) - 1;
+    memcpy(e->name, name, name_len);
+    e->name[name_len] = '\0';
+    e->index = slot; // use slot index
+    e->proto[0] = '\0';
+
+    state->ir_signal_block_offsets[slot] = line_offset;
+    state->ir_signal_block_lengths[slot] = 0; // Set when the block is closed
+    state->ir_signal_count++;
+    return true;
+}
+
+// Stream/index .ir file without holding entire file in RAM. Only the start of
+// each line is kept, so lines may span any number of reads.
 static bool ir_index_buttons_from_file(AppState* state) {
     if(!state || !state->ir_file_path[0]) return false;
 
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage_file_alloc(storage);
-    bool ok = false;
+    state->ir_signal_count = 0;
 
-    do {
-        if(!storage_file_open(file, state->ir_file_path, FSAM_READ, FSOM_OPEN_EXISTING)) break;
+    if(storage_file_open(file, state->ir_file_path, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        char buf[512];
+        char line[64];
+        size_t line_len = 0;
+        size_t line_offset = 0;
+        size_t offset = 0;
+        bool has_room = true;
+        size_t read;
 
-        const size_t buf_size = 512;
-        uint8_t buf[buf_size];
-        size_t global_offset = 0;
-        bool in_block = false;
-        size_t block_start = 0;
-
-        state->ir_signal_count = 0;
-        if(!ir_ensure_signals(state, 1)) break;
-
-        while(true) {
-            uint16_t read = storage_file_read(file, buf, buf_size);
-            if(read == 0) break;
-
-            size_t pos = 0;
-            while(pos < read && state->ir_signal_count < IR_SIGNAL_CAPACITY) {
-                // Consume whitespace
-                while(pos < read && (buf[pos] == '\r' || buf[pos] == '\n' || buf[pos] == ' ' ||
-                                     buf[pos] == '\t')) {
-                    if(buf[pos] == '\n' || buf[pos] == '\r') {
-                        if(in_block) {
-                            // Potential end of block handled when we see next header
-                        }
-                    }
-                    pos++;
-                    global_offset++;
-                }
-                if(pos >= read) break;
-
-                // Skip comments
-                if(buf[pos] == '#') {
-                    while(pos < read && buf[pos] != '\n' && buf[pos] != '\r') {
-                        pos++;
-                        global_offset++;
-                    }
-                    continue;
-                }
-
-                // Detect "name:" start
-                const char name_hdr[] = "name:";
-                if(read - pos >= sizeof(name_hdr) - 1 &&
-                   memcmp(buf + pos, name_hdr, sizeof(name_hdr) - 1) == 0) {
-                    // If we were already in a block, close it at current global_offset
-                    if(in_block && state->ir_signal_count > 0) {
-                        state->ir_signal_block_lengths[state->ir_signal_count - 1] =
-                            (global_offset)-state
-                                ->ir_signal_block_offsets[state->ir_signal_count - 1];
-                    }
-
-                    in_block = true;
-                    block_start = global_offset;
-
-                    // Parse name on this line to populate label
-                    size_t line_end = pos;
-                    while(line_end < read && buf[line_end] != '\n' && buf[line_end] != '\r')
-                        line_end++;
-
-                    size_t val_start = pos + (sizeof(name_hdr) - 1);
-                    while(val_start < line_end &&
-                          (buf[val_start] == ' ' || buf[val_start] == '\t')) {
-                        val_start++;
-                    }
-                    size_t val_end = line_end;
-                    while(val_end > val_start &&
-                          (buf[val_end - 1] == ' ' || buf[val_end - 1] == '\t')) {
-                        val_end--;
-                    }
-
-                    if(state->ir_signal_count < IR_SIGNAL_CAPACITY &&
-                       ir_ensure_signals(state, state->ir_signal_count + 1)) {
-                        IrSignalEntry* e = &state->ir_signals[state->ir_signal_count];
-                        size_t name_len = (val_end > val_start) ? (val_end - val_start) : 0;
-                        if(name_len >= sizeof(e->name)) name_len = sizeof(e->name) - 1;
-                        if(name_len > 0) {
-                            memcpy(e->name, buf + val_start, name_len);
-                            e->name[name_len] = '\0';
-                        } else {
-                            e->name[0] = '\0';
-                        }
-                        e->index = state->ir_signal_count; // use slot index
-                        e->proto[0] = '\0';
-
-                        state->ir_signal_block_offsets[state->ir_signal_count] = block_start;
-                        state->ir_signal_block_lengths[state->ir_signal_count] = 0; // temp
-                        state->ir_signal_count++;
-                    }
-
-                    global_offset += (line_end - pos);
-                    pos = line_end;
-                    continue;
-                }
-
-                // Detect end of block by seeing next header in subsequent iterations
-                // Consume rest of line
-                while(pos < read && buf[pos] != '\n' && buf[pos] != '\r') {
-                    pos++;
-                    global_offset++;
+        while(has_room && (read = storage_file_read(file, buf, sizeof(buf))) > 0) {
+            for(size_t i = 0; i < read && has_room; i++, offset++) {
+                char c = buf[i];
+                if(c == '\n' || c == '\r') {
+                    line[line_len] = '\0';
+                    has_room = ir_index_line(state, line, line_offset);
+                    line_len = 0;
+                } else if(line_len > 0 || (c != ' ' && c != '\t')) {
+                    if(line_len == 0) line_offset = offset;
+                    if(line_len < sizeof(line) - 1) line[line_len++] = c;
                 }
             }
         }
 
-        // Close last block length if open
-        if(in_block && state->ir_signal_count > 0) {
-            uint64_t file_size = storage_file_size(file);
-            state->ir_signal_block_lengths[state->ir_signal_count - 1] =
-                (size_t)file_size - state->ir_signal_block_offsets[state->ir_signal_count - 1];
+        if(has_room) {
+            // The last line may not end in a newline
+            line[line_len] = '\0';
+            has_room = ir_index_line(state, line, line_offset);
         }
-
-        ok = state->ir_signal_count > 0;
-    } while(false);
-
-    if(file) {
+        if(has_room && state->ir_signal_count > 0) {
+            // The last block runs to the end of the file
+            size_t last = state->ir_signal_count - 1;
+            state->ir_signal_block_lengths[last] =
+                (size_t)storage_file_size(file) - state->ir_signal_block_offsets[last];
+        }
         storage_file_close(file);
-        storage_file_free(file);
-    }
-    if(storage) {
-        furi_record_close(RECORD_STORAGE);
     }
 
-    return ok;
+    storage_file_free(file);
+    furi_record_close(RECORD_STORAGE);
+    return state->ir_signal_count > 0;
 }
 
 static bool ir_query_and_parse_universals(AppState* state) {
@@ -2562,14 +2518,14 @@ static bool ir_query_and_parse_universals(AppState* state) {
     uart_reset_text_buffers(state->uart_context);
     send_uart_command("ir universals list\n", state);
 
-    char buffer[IR_UART_PARSE_BUF_SIZE];
-
-    if(!ir_wait_for_reply(state, buffer, sizeof(buffer), NULL, false, 3000)) {
-        return false;
-    }
+    char* buffer = ir_wait_for_reply(state, false, 3000);
+    if(!buffer) return false;
 
     state->ir_universal_count = 0;
-    if(!ir_ensure_universals(state, 1)) return false;
+    if(!ir_ensure_universals(state, 1)) {
+        free(buffer);
+        return false;
+    }
     bool in_files_section = false;
 
     size_t pos = 0;
@@ -2616,6 +2572,7 @@ static bool ir_query_and_parse_universals(AppState* state) {
         }
     }
 
+    free(buffer);
     return state->ir_universal_count > 0;
 }
 
@@ -2631,14 +2588,14 @@ static bool ir_query_and_parse_universal_buttons(AppState* state, const char* fi
     snprintf(cmd, sizeof(cmd), "ir show %s\n", path);
     send_uart_command(cmd, state);
 
-    char buffer[IR_UART_PARSE_BUF_SIZE];
-
-    if(!ir_wait_for_reply(state, buffer, sizeof(buffer), NULL, true, 5000)) {
-        return false;
-    }
+    char* buffer = ir_wait_for_reply(state, true, 5000);
+    if(!buffer) return false;
 
     state->ir_signal_count = 0;
-    if(!ir_ensure_signals(state, 1)) return false;
+    if(!ir_ensure_signals(state, 1)) {
+        free(buffer);
+        return false;
+    }
 
     size_t pos = 0;
     char* line = NULL;
@@ -2687,8 +2644,8 @@ static bool ir_query_and_parse_universal_buttons(AppState* state, const char* fi
         }
     }
 
-    bool result = state->ir_signal_count > 0;
-    return result;
+    free(buffer);
+    return state->ir_signal_count > 0;
 }
 
 static void ir_show_remotes_menu(AppState* state) {
@@ -3045,8 +3002,54 @@ static void show_result_dialog(AppState* state, const char* header, const char* 
 static void ir_sweep_stop_callback(void* context) {
     AppState* state = (AppState*)context;
     if(!state) return;
+    state->ir_sweep_active = false;
     send_uart_command("stop\n", state);
     app_info_ok_callback(state);
+}
+
+static void ir_sweep_leave_callback(void* context) {
+    AppState* state = (AppState*)context;
+    if(!state) return;
+    state->ir_sweep_active = false;
+    app_info_ok_callback(state);
+}
+
+// Runs on the view dispatcher thread while it is idle.
+void ir_sweep_tick_callback(void* context) {
+    static const struct {
+        const char* match;
+        const char* message;
+    } results[] = {
+        {"universal sendall already running",
+         "Universal send already running; use 'stop' to cancel."},
+        {"no builtin signals named", "No builtin signals with that name."},
+        {"no signals named", "No file signals with that name."},
+        {"universal sendall finished", "Universal send finished."},
+        {"universal sendall stopped", "Universal send stopped."},
+    };
+
+    AppState* state = context;
+    if(!state || !state->ir_sweep_active) return;
+
+    char buffer[512];
+    size_t len = 0;
+    const char* message = NULL;
+    if(uart_copy_text_buffer_tail(state->uart_context, buffer, sizeof(buffer), &len) && len > 0) {
+        state->ir_sweep_have_output = true;
+        for(size_t i = 0; i < COUNT_OF(results) && !message; i++) {
+            if(strstr(buffer, results[i].match)) message = results[i].message;
+        }
+    }
+    if(!message && !state->ir_sweep_have_output &&
+       furi_get_tick() - state->ir_sweep_start >= furi_ms_to_ticks(60000)) {
+        message = "No response from ESP.";
+    }
+    if(!message) return;
+
+    state->ir_sweep_active = false;
+    confirmation_view_set_text(state->confirmation_view, message);
+    confirmation_view_set_ok_callback(state->confirmation_view, app_info_ok_callback, state);
+    confirmation_view_set_cancel_callback(state->confirmation_view, app_info_ok_callback, state);
 }
 
 static bool handle_ir_command_feedback_ex(
@@ -3072,14 +3075,20 @@ static bool handle_ir_command_feedback_ex(
     }
 
     if(is_uni_sendall) {
+        // This can run for minutes. Return to the dispatcher so OK/Back keep
+        // working and let ir_sweep_tick_callback report the outcome.
+        state->ir_sweep_active = true;
+        state->ir_sweep_have_output = false;
+        state->ir_sweep_start = furi_get_tick();
         state->previous_view = state->current_view;
         confirmation_view_set_header(state->confirmation_view, "Universal send");
         confirmation_view_set_text(state->confirmation_view, "Universal sending...\nOK = Stop");
         confirmation_view_set_ok_callback(state->confirmation_view, ir_sweep_stop_callback, state);
         confirmation_view_set_cancel_callback(
-            state->confirmation_view, app_info_ok_callback, state);
+            state->confirmation_view, ir_sweep_leave_callback, state);
         view_dispatcher_switch_to_view(state->view_dispatcher, VIEW_CONFIRMATION);
         state->current_view = VIEW_CONFIRMATION;
+        return true;
     } else if(is_dazzler) {
         show_result_dialog(state, "IR Dazzler", "Working...");
     } else {
@@ -3098,7 +3107,7 @@ static bool handle_ir_command_feedback_ex(
     bool saw_ok = false;
 
     uint32_t start = furi_get_tick();
-    const uint32_t timeout_ms = is_uni_sendall ? 60000 : 5000;
+    const uint32_t timeout_ms = 5000;
 
     while(furi_get_tick() - start < timeout_ms) {
         furi_delay_ms(100);
@@ -3163,8 +3172,8 @@ static bool handle_ir_command_feedback_ex(
                     char proto[16] = {0};
                     char addr[16] = {0};
                     char cmd[16] = {0};
-                    char len_str[8] = {0};
-                    char freq_str[24] = {0};
+                    char len_str[16] = {0};
+                    char freq_str[32] = {0};
                     char duty_str[16] = {0};
 
                     if(strncmp(p, "raw ", 4) == 0 || strncmp(p, "raw len=", 8) == 0 ||
@@ -3318,66 +3327,6 @@ static bool handle_ir_command_feedback_ex(
                     start = timeout_ms + start;
                     break;
                 }
-            } else if(is_uni_sendall) {
-                if(strstr(line, "universal sendall already running")) {
-                    strncpy(
-                        message,
-                        "Universal send already running; use 'stop' to cancel.",
-                        sizeof(state->confirmation_message) - 1);
-                    message[sizeof(state->confirmation_message) - 1] = '\0';
-                    start = timeout_ms + start;
-                    break;
-                }
-                if(strstr(line, "universal sendall started")) {
-                }
-                if(strstr(line, "no builtin signals named")) {
-                    strncpy(
-                        message,
-                        "No builtin signals with that name.",
-                        sizeof(state->confirmation_message) - 1);
-                    message[sizeof(state->confirmation_message) - 1] = '\0';
-                    start = timeout_ms + start;
-                    break;
-                }
-                if(strstr(line, "no signals named")) {
-                    strncpy(
-                        message,
-                        "No file signals with that name.",
-                        sizeof(state->confirmation_message) - 1);
-                    message[sizeof(state->confirmation_message) - 1] = '\0';
-                    start = timeout_ms + start;
-                    break;
-                }
-                if(strstr(line, "universal sendall finished")) {
-                    strncpy(
-                        message,
-                        "Universal send finished.",
-                        sizeof(state->confirmation_message) - 1);
-                    message[sizeof(state->confirmation_message) - 1] = '\0';
-                    confirmation_view_set_header(state->confirmation_view, "Universal send");
-                    confirmation_view_set_text(state->confirmation_view, message);
-                    confirmation_view_set_ok_callback(
-                        state->confirmation_view, app_info_ok_callback, state);
-                    confirmation_view_set_cancel_callback(
-                        state->confirmation_view, app_info_ok_callback, state);
-                    start = timeout_ms + start;
-                    break;
-                }
-                if(strstr(line, "universal sendall stopped")) {
-                    strncpy(
-                        message,
-                        "Universal send stopped.",
-                        sizeof(state->confirmation_message) - 1);
-                    message[sizeof(state->confirmation_message) - 1] = '\0';
-                    confirmation_view_set_header(state->confirmation_view, "Universal send");
-                    confirmation_view_set_text(state->confirmation_view, message);
-                    confirmation_view_set_ok_callback(
-                        state->confirmation_view, app_info_ok_callback, state);
-                    confirmation_view_set_cancel_callback(
-                        state->confirmation_view, app_info_ok_callback, state);
-                    start = timeout_ms + start;
-                    break;
-                }
             }
         }
 
@@ -3399,9 +3348,10 @@ static bool handle_ir_command_feedback_ex(
             confirmation_view_set_text(state->confirmation_view, message);
         }
     } else if(have_output) {
-        char display[256];
-        snprintf(display, sizeof(display), "No match.\nRaw:\n%.180s", raw_buffer);
-        confirmation_view_set_text(state->confirmation_view, display);
+        // The view keeps the pointer, so the text must outlive this call.
+        snprintf(
+            message, sizeof(state->confirmation_message), "No match.\nRaw:\n%.180s", raw_buffer);
+        confirmation_view_set_text(state->confirmation_view, message);
     } else {
         confirmation_view_set_text(state->confirmation_view, "No response from ESP.");
     }
@@ -4007,6 +3957,10 @@ void show_wifi_capture_menu(AppState* state) {
         "Packet Capture",
         state->wifi_capture_menu,
         11);
+
+    // Ensure sniff cycling label persists
+    submenu_change_item_label(
+        state->wifi_capture_menu, 0, sniff_commands[current_sniff_index].label);
 }
 
 void show_wifi_attack_menu(AppState* state) {

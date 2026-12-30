@@ -109,6 +109,7 @@ void uart_storage_reset_logs(UartStorageContext* ctx);
 void uart_storage_safe_cleanup(UartStorageContext* ctx);
 void uart_reset_text_buffers(UartContext* uart);
 bool uart_copy_text_buffer(UartContext* uart, char* out, size_t out_size, size_t* out_len);
+size_t uart_copy_text_buffer_head(UartContext* uart, char* out, size_t out_size);
 bool uart_copy_text_buffer_tail(UartContext* uart, char* out, size_t out_size, size_t* out_len);
 void uart_cleanup_capture_streams(UartContext* uart);
 void uart_wait_capture_idle(UartContext* uart);
